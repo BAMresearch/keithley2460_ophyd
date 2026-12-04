@@ -641,9 +641,12 @@ class Keithley2460SequenceBackend:
         extra = list(self._errors)
         if status.model == "trigger.STATE_FAILED":
             extra.append("trigger model failed")
-        if status.output:
+        if status.output or logged is None or extra:
+            # Abnormal ends skip the end and stop blocks that clear the digital
+            # outputs: oe_seq_off clears them (LOAD included) even with output OFF.
             self._off("oe_seq_off()")
-            extra.append("output ON after the model ended; forced OFF")
+            if status.output:
+                extra.append("output ON after the model ended; forced OFF")
         if extra and outcome in ("completed", "stopped_cutoff"):
             outcome = "error"
         self._outcome = (outcome, "; ".join(filter(None, [detail, *extra])))

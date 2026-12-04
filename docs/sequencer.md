@@ -214,13 +214,16 @@ takes `DELAY d → MEASURE → limit/counter blocks` per sample:
   before the 2460 is waiting skips one cycle. The step's marker block takes
   READY low. The backend reports the wait as `WAITING_TRIGGER`; the Flyer does
   not count observed waiting time against its completion bound (planned
-  duration + margin + two poll periods per wait). The replay places the
+  duration + margin + two poll periods and 100 ms per wait; the model reports
+  WAITING only after 100 ms at the block, Rev. C 14-270). The replay places the
   waited step's `step_start` one sample interval before its first sample.
   Edge-to-current latency at this block position is not yet measured on the
   bench (expected ~1–2 ms from the START numbers below).
 - LOAD line (`SequencerProfile.load_line`, default 3; 0 = none): high from the
   start of every non-REST step (current and CV hold) until a REST step starts,
-  low at the end, on the stop path and in `oe_seq_off` (abort). It is set in
+  low at the end, on the stop path and in `oe_seq_off` (abort; the backend
+  also calls it when a run ends without its end or stop block, such as a
+  firmware failure with the output already OFF). It is set in
   the same block as the marker, so it costs no block and changes about 1 ms
   after the source level (as the marker; not yet on the scope). A level, so a
   logger that samples at a detector frame rate cannot miss it.

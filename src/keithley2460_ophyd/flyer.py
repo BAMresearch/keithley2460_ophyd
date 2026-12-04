@@ -31,6 +31,9 @@ EVENT_FIELDS = (
     "event_kind",
     "event_detail",
 )
+# The trigger model reports WAITING only after 100 ms at a wait block
+# (Reference Manual Rev. C, 14-270); until then the host sees RUNNING.
+_WAIT_DETECTION_S = 0.1
 _ACTIVE = {
     DeviceState.RUNNING,
     DeviceState.WAITING_START,
@@ -288,11 +291,11 @@ class SequenceFlyer(Device):
                         assert self._request is not None
                         sequence = self._request.sequence
                         # A wait shorter than a poll is not observed; each may also
-                        # be over-counted by up to one poll, so allow two per wait.
-                        bound = (
-                            nominal_duration_s(sequence)
-                            + self._margin
-                            + trigger_waits(sequence) * 2 * self._poll_period
+                        # be over-counted by up to one poll, so allow two per wait,
+                        # plus the firmware's delay before it reports WAITING.
+                        bound = nominal_duration_s(sequence) + self._margin
+                        bound += trigger_waits(sequence) * (
+                            2 * self._poll_period + _WAIT_DETECTION_S
                         )
                         waited = self._waited + (
                             0.0 if self._waiting_since is None else now - self._waiting_since

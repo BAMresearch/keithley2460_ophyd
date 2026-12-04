@@ -342,6 +342,23 @@ def test_stale_on_after_model_end_is_forced_off_and_fails(backend, instrument, l
     assert backend.inspect() == (DeviceState.COMPLETE, False)
 
 
+def test_firmware_failure_with_output_off_clears_load(backend, instrument, limits):
+    request = pulse_request(limits)
+    _, rows = instrument_records(request.sequence, limits)
+    backend.prepare(request)
+    backend.kickoff()
+    instrument.start()
+    instrument.add(rows[:5])
+    # The firmware stops the model mid-pulse: no end or stop block runs.
+    instrument.g.model_state = "trigger.STATE_FAILED"
+    instrument.g.src.output = "smu.OFF"
+    instrument.g.digio.line[3].state = "HIGH"
+    *_, outcome, detail = drain(backend)
+    assert outcome == "aborted" and "trigger model failed" in detail
+    assert "forced OFF" not in detail
+    assert instrument.g.digio.line[3].state == "LOW"
+
+
 def test_external_start_waits_then_runs(backend, instrument, limits):
     backend.prepare(pulse_request(limits, start_mode="external"))
     backend.kickoff()
