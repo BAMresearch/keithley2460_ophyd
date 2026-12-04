@@ -58,10 +58,16 @@ class Step:
     label: str = ""
     # VOLTAGE only: the source's current limit; None uses the session's i_max_abs.
     i_limit: float | None = None
+    # Hold the previous 0 A rest (or the output OFF before the first step) until
+    # an edge on the START input, then start this step. The wait is not sampled,
+    # checks no cutoff and has no timeout; it does not count towards duration_s.
+    wait_trigger: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, StepMode):
             raise ValidationError("mode must be a StepMode")
+        if not isinstance(self.wait_trigger, bool):
+            raise ValidationError("wait_trigger must be bool")
         number(self.level, "level")
         positive(self.duration_s, "duration_s")
         if not isinstance(self.sampling, Sampling):
@@ -226,6 +232,16 @@ def nominal_duration_s(sequence: Sequence) -> float:
         raise ValidationError("nominal_duration_s overflows") from exc
 
 
+def trigger_waits(sequence: Sequence) -> int:
+    """Trigger waits a full-duration run passes through (``wait_trigger`` executions)."""
+    _check_sequence(sequence)
+    return sum(
+        _executions(sequence, index)
+        for index, step in enumerate(sequence.steps)
+        if step.wait_trigger
+    )
+
+
 def expected_records(sequence: Sequence) -> int:
     """Full-duration record upper bound, including every block execution."""
     _check_sequence(sequence)
@@ -238,6 +254,16 @@ def expected_records(sequence: Sequence) -> int:
     return total
 
 
+def predecessors(sequence: Sequence, index: int) -> tuple[int, ...]:
+    """Steps that can run directly before step ``index`` (none before the first)."""
+    _check_sequence(sequence)
+    before = [] if index == 0 else [index - 1]
+    block = sequence.repeat
+    if block is not None and index == block.first and block.count > 1:
+        before.append(block.last)
+    return tuple(dict.fromkeys(before))
+
+
 def validate(sequence: Sequence, limits: SafetyLimits) -> None:
     """Check a structurally valid sequence against configured session limits.
 
@@ -248,6 +274,13 @@ def validate(sequence: Sequence, limits: SafetyLimits) -> None:
     if not isinstance(limits, SafetyLimits):
         raise ValidationError("limits must be SafetyLimits")
     for index, step in enumerate(sequence.steps):
+        if step.wait_trigger:
+            for before in predecessors(sequence, index):
+                if sequence.steps[before].mode != StepMode.REST:
+                    raise ValidationError(
+                        f"step {index}: wait_trigger needs a REST before it (step {before} "
+                        "is not), so the wait holds 0 A"
+                    )
         if step.mode == StepMode.CURRENT and abs(step.level) > limits.i_max_abs:
             raise ValidationError(f"step {index}: level exceeds i_max_abs")
         if step.i_limit is not None and step.i_limit > limits.i_max_abs:

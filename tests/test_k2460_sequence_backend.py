@@ -28,7 +28,12 @@ from keithley2460_ophyd.exceptions import (  # noqa: E402
     ValidationError,
 )
 from keithley2460_ophyd.models import (  # noqa: E402
+    RepeatBlock,
     SafetyLimits,
+    Sampling,
+    Sequence,
+    Step,
+    StepMode,
     expanded,
 )
 from keithley2460_ophyd.sequence_backend import (  # noqa: E402
@@ -148,7 +153,7 @@ def test_parsers_reject_malformed_replies():
 def test_connect_installs_runtime_and_verifies_identity(instrument, clock):
     backend = make_backend(instrument, clock)
     backend.connect()
-    assert instrument.g.oe_seq_runtime_build == "seq-v2"
+    assert instrument.g.oe_seq_runtime_build == "seq-v3"
     assert backend.inspect() == (DeviceState.IDLE, False)
     assert backend.equipment()["firmware"] == "1.7.16a"
 
@@ -347,6 +352,27 @@ def test_external_start_waits_then_runs(backend, instrument, limits):
     assert len(poll.readout["t_s"]) == 0 and poll.outcome is None
     assert backend.time_origin_epoch_s() is None
     instrument.g.model_block = 9  # a later WAITING (not the START wait) is running
+    assert backend.inspect()[0] == DeviceState.RUNNING
+
+
+def trigger_gated_request(limits):
+    pulse = Step(StepMode.CURRENT, 0.001, 0.2, Sampling(0.1), v_max=3.5, wait_trigger=True)
+    rest = Step(StepMode.REST, 0.0, 0.2, Sampling(0.1))
+    sequence = Sequence((rest, pulse, rest), RepeatBlock(1, 2, 3))
+    return SequenceRequest("cycle 001", sequence, limits)
+
+
+def test_a_trigger_wait_inside_the_run_is_reported_as_waiting_trigger(backend, instrument, limits):
+    backend.prepare(trigger_gated_request(limits))
+    call = next(c for c in instrument.sent if "oe_seq_configure" in c)
+    assert "oe_seq_configure, 0, 4, 0.01, 4.1, 1, 2, 4, 6, 1, 1, 1, 3)" in call  # LOAD line 3
+    assert instrument.g.digio.line[3].mode == "OUT"
+    wait_block = next(plan.wait_block for plan in backend._program.steps if plan.wait_block)
+    backend.kickoff()
+    instrument.g.model_state = "trigger.STATE_WAITING"
+    instrument.g.model_block = wait_block
+    assert backend.inspect()[0] == DeviceState.WAITING_TRIGGER
+    instrument.g.model_block = wait_block + 1
     assert backend.inspect()[0] == DeviceState.RUNNING
 
 
@@ -649,10 +675,10 @@ def test_prepare_rechecks_the_block_count_before_upload(backend, instrument, lim
 def test_an_older_runtime_build_on_the_instrument_is_refused(instrument, clock):
     instrument.lua.execute(sequencer_packaged_runtime().source)
     instrument.g.oe_seq_runtime_build = "seq-v1"  # what a runtime from before 264c63c reports
-    with pytest.raises(IncompatibleInstrumentError, match="'seq-v1' is not 'seq-v2'"):
+    with pytest.raises(IncompatibleInstrumentError, match="'seq-v1' is not 'seq-v3'"):
         make_backend(instrument, clock, install_runtime=False).connect()
     instrument.g.model_state = "trigger.STATE_RUNNING"  # observed, never reinstalled under
-    with pytest.raises(IncompatibleInstrumentError, match="'seq-v1' is not 'seq-v2'"):
+    with pytest.raises(IncompatibleInstrumentError, match="'seq-v1' is not 'seq-v3'"):
         make_backend(instrument, clock).connect()
 
 

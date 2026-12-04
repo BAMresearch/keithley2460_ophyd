@@ -150,7 +150,7 @@ def out(lua) -> list[str]:
 
 
 def configure(lua, **overrides):
-    # Default lines: outputs READY 1, BUSY 2, MARKER 4; START input 6.
+    # Default lines: outputs READY 1, BUSY 2, LOAD 3, MARKER 4; START input 6.
     args = dict(
         v_min=0.0,
         v_max=2.5,
@@ -163,6 +163,7 @@ def configure(lua, **overrides):
         four_wire=1,
         front=1,
         edge=1,
+        load=3,
     )
     args.update(overrides)
     lua.globals().oe_seq_configure(*args.values())
@@ -193,7 +194,7 @@ def minimal_program(lua):
 
 # The build string is what the backend checks on an instrument that already
 # holds a runtime, so every change to sequencer.tsp needs a new build.
-BUILD_DIGESTS = {"seq-v2": "2f7010bc22895e881cac03355bbe1918745ecc835a488107d65a3112e393d6ae"}
+BUILD_DIGESTS = {"seq-v3": "e16f77241b22100284ecbb61ea81ee3aa245eea790ca2ef117868b8126f5ad0c"}
 
 
 def test_runtime_changes_come_with_a_new_build():
@@ -269,8 +270,9 @@ def test_configure_sets_highz_for_both_functions_and_lines(lua):
         "smu.FUNC_DC_CURRENT": "smu.OFFMODE_HIGHZ",
         "smu.FUNC_DC_VOLTAGE": "smu.OFFMODE_HIGHZ",
     }
-    assert all(g.digio.line[line].mode == "OUT" for line in (1, 2, 4))
-    assert g.digio.line[3].mode is None and g.digio.line[5].mode is None
+    assert all(g.digio.line[line].mode == "OUT" for line in (1, 2, 3, 4))
+    assert all(g.digio.line[line].state == "LOW" for line in (1, 2, 3, 4))
+    assert g.digio.line[5].mode is None
     assert g.digio.line[6].mode == "TRIGIN" and g.trigger.digin[6].edge == "RISING"
     assert g.format.asciiprecision == 15
     assert g.src.func == "smu.FUNC_DC_CURRENT" and g.src.level == 0
@@ -289,6 +291,11 @@ def test_configure_sets_highz_for_both_functions_and_lines(lua):
         dict(four_wire=2),
         dict(edge=3),
         dict(vlimit_max=0),
+        dict(load=4),  # the marker line
+        dict(load=6),  # the START input
+        dict(load=7),
+        dict(load=-1),
+        dict(load=None),  # an 11-argument call from an older host
     ],
 )
 def test_configure_rejects_bad_settings(lua, overrides):
@@ -404,7 +411,7 @@ def test_each_block_code_builds_the_documented_trigger_block(lua):
     "call,message",
     [
         ((1, 1, 3, 1, 0, 0), "source entry"),
-        ((1, 3, 4, 4, 0, 0), "mask"),  # line 3 is not an output
+        ((1, 3, 16, 16, 0, 0), "mask"),  # line 5 is not an output
         ((1, 3, 32, 32, 0, 0), "mask"),  # line 6 is the START input
         ((1, 3, 2, 8, 0, 0), "pattern"),  # busy bit under a marker-only mask
         ((1, 3, 1, 10, 0, 0), "pattern"),  # ready bit under a busy+marker mask
@@ -433,7 +440,10 @@ def test_blocks_are_validated(lua, call, message):
 # Commit, arm, data, shutdown
 
 
-@pytest.mark.parametrize("pattern,mask", [(0, 11), (11, 11), (8, 11), (2, 3), (10, 10), (1, 1)])
+@pytest.mark.parametrize(
+    "pattern,mask",
+    [(0, 11), (11, 11), (8, 11), (2, 3), (10, 10), (1, 1), (12, 13), (0, 15), (4, 4)],
+)
 def test_digital_blocks_accept_any_pattern_within_the_output_lines(lua, pattern, mask):
     g = build(lua, n_blocks=1)
     g.oe_seq_block(1, 3, pattern, mask, 0, 0)
@@ -525,7 +535,24 @@ def test_off_handles_the_stale_output_attribute(lua):
     assert out(lua)[-1] == "OFF"
     assert g.src.output == "smu.OFF" and g.src.func == "smu.FUNC_DC_CURRENT"
     assert g.oe_seq_state == "aborted" and g.model_state == "trigger.STATE_IDLE"
-    assert all(g.digio.line[line].state == "LOW" for line in (1, 2, 4))
+    assert all(g.digio.line[line].state == "LOW" for line in (1, 2, 3, 4))
+
+
+def test_configure_without_a_load_line_leaves_line_3_alone(lua):
+    configure(lua, load=0)
+    g = lua.globals()
+    assert g.digio.line[3].mode is None
+    g.oe_seq_begin(1, 1, 1, 10)
+    with pytest.raises(lupa.LuaError, match="mask"):
+        g.oe_seq_block(1, 3, 4, 4, 0, 0)
+
+
+def test_load_line_goes_low_on_abort(lua):
+    g = minimal_program(lua)
+    g.oe_seq_arm()
+    g.digio.line[3].state = "HIGH"  # set by a step's DIGIO block
+    g.oe_seq_abort()
+    assert g.digio.line[3].state == "LOW"
 
 
 def test_ping_posts_a_timestamped_event(lua):

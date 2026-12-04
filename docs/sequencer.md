@@ -113,14 +113,16 @@ Per step (one or two sampling phases):
 | `BLOCK_RESET_BRANCH_COUNT` (this phase's counter) | ✓ | ✓ |
 | `BLOCK_CONFIG_RECALL OE_SRC[s], OE_MEAS[m]` | ✓ | ✓ (same s, phase-2 m) |
 | `BLOCK_SOURCE_OUTPUT ON` — only if the step can follow a step of the other source function, or is the first step | if needed | – |
-| `BLOCK_DIGITAL_IO` marker line high | ✓ | – |
+| `BLOCK_DIGITAL_IO` marker line high; LOAD high (non-REST step) or low (REST); READY low after a trigger wait | ✓ | – |
 | `BLOCK_DELAY_CONSTANT d` | ✓ | ✓ |
 | `BLOCK_MEASURE_DIGITIZE buf, 1` | ✓ | ✓ |
-| `BLOCK_DIGITAL_IO` marker line low (idempotent after the first sample) | ✓ | – |
+| `BLOCK_DIGITAL_IO` marker line low, LOAD unchanged (idempotent after the first sample) | ✓ | – |
 | `BLOCK_BRANCH_LIMIT_CONSTANT` cutoff(s), see §7 | 1–2 | 1–2 |
 | `BLOCK_BRANCH_COUNTER n → DELAY` | ✓ | ✓ |
 
-About 16–18 blocks per two-phase step. Counters restart by themselves after
+A step with `wait_trigger` starts with two more blocks, before the reset:
+`BLOCK_DIGITAL_IO` READY high and `BLOCK_WAIT` on the START line with
+`CLEAR_ENTER` (§8). About 16–18 blocks per two-phase step. Counters restart by themselves after
 completing; the reset block is still needed because a cutoff can leave a
 counter part-way, and it costs nothing measurable.
 
@@ -130,8 +132,8 @@ Around the steps:
   `BLOCK_LOG_EVENT` "OE_T0" (time origin, §8), busy high (and READY low).
 - Repeat block: `RESET` of the repeat counter before the block's first step;
   `BRANCH_COUNTER count → first step of the block` after its last step.
-- Normal end: `SOURCE_OUTPUT OFF`, marker and busy low. **Stop path** (separate
-  blocks): `SOURCE_OUTPUT OFF`, lines low. The final block number reported by
+- Normal end: `SOURCE_OUTPUT OFF`, READY, BUSY, MARKER and LOAD low. **Stop path**
+  (separate blocks): `SOURCE_OUTPUT OFF`, the same lines low. The final block number reported by
   `trigger.model.state()` tells completed from stopped.
 - No unreachable blocks (validation fails at initiate): the compiler emits the
   stop path only if some branch targets it, and never places blocks after an
@@ -202,6 +204,26 @@ takes `DELAY d → MEASURE → limit/counter blocks` per sample:
   `CLEAR_ENTER`, so only an edge after arming starts the run). On the scope: START →
   busy 65 µs (v14 polling: 5.0 ms); t = 0 (`OE_T0`, logged just before busy) is
   within ~0.1 ms of the START edge; first marker 30.66 ms after START. The output stays OFF while waiting.
+- Trigger-gated steps (`Step.wait_trigger`, for one beamline trigger per
+  pulse cycle): before the step, READY goes high and a `BLOCK_WAIT` on the
+  START line (`CLEAR_ENTER`) holds the previous step's 0 A rest, or the output
+  OFF before the first step, until the next edge. The validator requires a REST
+  before such a step (including the repeat back edge), so a wait never holds a
+  load. The wait is not sampled, checks no cutoff and has no timeout; an edge
+  that arrives while no wait is active is discarded, so a trigger that comes
+  before the 2460 is waiting skips one cycle. The step's marker block takes
+  READY low. The backend reports the wait as `WAITING_TRIGGER`; the Flyer does
+  not count observed waiting time against its completion bound (planned
+  duration + margin + two poll periods per wait). The replay places the
+  waited step's `step_start` one sample interval before its first sample.
+  Edge-to-current latency at this block position is not yet measured on the
+  bench (expected ~1–2 ms from the START numbers below).
+- LOAD line (`SequencerProfile.load_line`, default 3; 0 = none): high from the
+  start of every non-REST step (current and CV hold) until a REST step starts,
+  low at the end, on the stop path and in `oe_seq_off` (abort). It is set in
+  the same block as the marker, so it costs no block and changes about 1 ms
+  after the source level (as the marker; not yet on the scope). A level, so a
+  logger that samples at a detector frame rate cannot miss it.
 - Marker line: high at every step start (each repeat too), low after the step's
   first sample; pulse width = first sample interval (scope: 6.24–6.29 ms at
   6.25 ms, 13/13 markers). The marker rises 1.07 ms **after** the source level
@@ -268,12 +290,12 @@ takes `DELAY d → MEASURE → limit/counter blocks` per sample:
 - Every line the host sends is a call to a packaged runtime function with
   numeric/whitelisted arguments, < 900 characters. No user TSP.
 
-## 11. Runtime API (`tsp/sequencer.tsp`, ABI `oe-k2460-seq-v1`, build `seq-v2`)
+## 11. Runtime API (`tsp/sequencer.tsp`, ABI `oe-k2460-seq-v2`, build `seq-v3`)
 
 | Function | Does |
 |---|---|
 | `oe_seq_status()` | one line: runtime state, model state, final block, output, buffer n, acknowledged offset, error count |
-| `oe_seq_configure(...)` | §3 settings; HIGH-Z both functions with read-back; digital lines; limits stored for entry validation |
+| `oe_seq_configure(..., edge, load)` | §3 settings; HIGH-Z both functions with read-back; digital lines (READY, BUSY, MARKER and the optional LOAD as outputs, low; START as trigger input); limits stored for entry validation |
 | `oe_seq_begin(n_src, n_meas, n_blocks, capacity, discard_id)` | refuses with unread records; deletes old lists/buffer; creates new |
 | `oe_seq_source(i, mode, level)` / `oe_seq_measure(i, func, nplc)` | validated against configured limits; stores entry i |
 | `oe_seq_block(i, kind, a, b, c, d)` | whitelist: recall, output, digio, delay, measure, limit_outside, limit_inside, counter, reset_counter, wait_start, log_event, branch_always; checks targets and indices |
@@ -316,12 +338,16 @@ the lowest-range start. Open:
    software assumes not (strict limits in compiler, replay and simulator).
 3. Not yet run on an RC dummy cell: cutoffs, CV taper and marker lag with a
    known capacitive load.
+4. LOAD line and trigger-gated steps (build `seq-v3`): not yet on the
+   instrument. Bench check: LOAD vs the current step on the scope, LOAD low
+   after a cutoff stop and an abort, edge-to-current latency at a step's wait,
+   early and extra edges discarded.
 
 ## 14. Defaults
 
 1. Fast sampling: 6 ms at 0.1 NPLC.
 2. Digital lines (outputs and the input kept apart): READY output line 1
    (high while armed and waiting for an external START), BUSY output line 2,
-   step MARKER output line 4, START input line 6; lines 3 and 5 unused. Set in
-   `SequencerProfile`.
+   LOAD output line 3 (high during non-REST steps), step MARKER output line 4,
+   START input line 6; line 5 unused. Set in `SequencerProfile`.
 3. `vlimit_margin_v` = 0.1 V.

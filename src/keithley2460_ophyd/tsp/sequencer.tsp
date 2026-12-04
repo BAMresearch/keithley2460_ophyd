@@ -6,8 +6,8 @@
 -- here against the session limits given to oe_seq_configure. The model runs
 -- instrument-locally and ends with the output OFF. Lua 5.0: no '#', no '%'.
 
-oe_seq_runtime_abi = "oe-k2460-seq-v1"
-oe_seq_runtime_build = "seq-v2"
+oe_seq_runtime_abi = "oe-k2460-seq-v2"
+oe_seq_runtime_build = "seq-v3"
 
 oe_seq_state = "idle"
 oe_seq_cfg = nil
@@ -109,6 +109,9 @@ function oe_seq_off()
         digio.line[oe_seq_cfg.ready].state = digio.STATE_LOW
         digio.line[oe_seq_cfg.marker].state = digio.STATE_LOW
         digio.line[oe_seq_cfg.busy].state = digio.STATE_LOW
+        if oe_seq_cfg.load > 0 then
+            digio.line[oe_seq_cfg.load].state = digio.STATE_LOW
+        end
     end
     if smu.source.output == smu.OFF then
         print("OFF")
@@ -125,9 +128,10 @@ function oe_seq_initialize()
 end
 
 -- Session settings. Lines: ready, busy, marker outputs; start input.
--- four_wire, front: 1/0. edge: 1 rising, 2 falling.
+-- four_wire, front: 1/0. edge: 1 rising, 2 falling. load: LOAD output line,
+-- high while a non-rest step runs; 0 = no LOAD line.
 function oe_seq_configure(v_min_abs, v_max_abs, i_max_abs, vlimit_max, ready, busy, marker,
-        start, four_wire, front, edge)
+        start, four_wire, front, edge, load)
     oe_seq_require_inactive_off()
     oe_seq_number(v_min_abs, "v_min_abs")
     oe_seq_number(v_max_abs, "v_max_abs")
@@ -150,6 +154,14 @@ function oe_seq_configure(v_min_abs, v_max_abs, i_max_abs, vlimit_max, ready, bu
             or busy == start or marker == start then
         error("ready, busy, marker and start lines must differ")
     end
+    oe_seq_integer(load, "load line", 0, 6)
+    if load == ready or load == busy or load == marker or load == start then
+        error("the load line must differ from the ready, busy, marker and start lines")
+    end
+    local outputs = { ready, busy, marker }
+    if load > 0 then
+        table.insert(outputs, load)
+    end
     oe_seq_integer(four_wire, "four_wire", 0, 1)
     oe_seq_integer(front, "front", 0, 1)
     oe_seq_integer(edge, "edge", 1, 2)
@@ -168,7 +180,7 @@ function oe_seq_configure(v_min_abs, v_max_abs, i_max_abs, vlimit_max, ready, bu
     if voltage_off ~= smu.OFFMODE_HIGHZ or smu.source.offmode ~= smu.OFFMODE_HIGHZ then
         error("HIGH-Z output-off mode not confirmed for both source functions")
     end
-    for _, line in ipairs({ ready, busy, marker }) do
+    for _, line in ipairs(outputs) do
         digio.line[line].mode = digio.MODE_DIGITAL_OUT
         digio.line[line].state = digio.STATE_LOW
     end
@@ -184,6 +196,7 @@ function oe_seq_configure(v_min_abs, v_max_abs, i_max_abs, vlimit_max, ready, bu
     oe_seq_cfg = {
         v_min = v_min_abs, v_max = v_max_abs, i_max = i_max_abs, vlimit_max = vlimit_max,
         ready = ready, busy = busy, marker = marker, start = start, four_wire = four_wire,
+        load = load, outputs = outputs,
     }
     print("OK")
 end
@@ -345,12 +358,11 @@ function oe_seq_block(i, code, a, b, c, d)
             oe_seq_count.output_off = oe_seq_count.output_off + 1
         end
     elseif code == 3 then
-        local outputs = { cfg.ready, cfg.busy, cfg.marker }
         oe_seq_integer(a, "pattern", 0, 63)
         oe_seq_integer(b, "mask", 1, 63)
-        local masked = oe_seq_split(b, outputs)
+        local masked = oe_seq_split(b, cfg.outputs)
         if masked == nil then
-            error("digital mask may only cover the ready, busy and marker lines")
+            error("digital mask may only cover the ready, busy, marker and load lines")
         end
         if oe_seq_split(a, masked) == nil then
             error("digital pattern outside its mask")
