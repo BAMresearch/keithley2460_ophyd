@@ -8,7 +8,7 @@ The host compiles a validated sequence of constant-current, constant-voltage and
 rest steps into a trigger model of at most 63 blocks, uploads it to a packaged,
 reviewed TSP runtime, and reads the stored readings back in bounded chunks. The
 2460 itself times every sample, checks the voltage limits after every reading,
-drives the digital marker, READY and BUSY lines and switches the output OFF at
+drives the digital marker, LOAD, READY and BUSY lines and switches the output OFF at
 the end. The host never paces samples and never sends user-written TSP.
 
 ```text
@@ -109,7 +109,7 @@ connection read-only: identity, command language and output state.
   is never reported as completed. Uncertain commands are never retried.
 - `prepare` refuses while unread records of an earlier run remain on the
   instrument; `archive_retained` saves them first.
-- Only the exact packaged runtime (`tsp/sequencer.tsp`, ABI `oe-k2460-seq-v1`)
+- Only the exact packaged runtime (`tsp/sequencer.tsp`, ABI `oe-k2460-seq-v2`)
   can be uploaded; its build and SHA-256 are checked after installation.
 
 The instrument does not watch the voltage between readings, and it cannot

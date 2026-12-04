@@ -29,10 +29,12 @@ from .models import (
     expected_records,
     limits_from_dict,
     nominal_duration_s,
+    predecessors,
     sample_schedule,
     sequence_from_dict,
     step_records,
     to_dict,
+    trigger_waits,
     validate,
 )
 from .runtime_artifact import RuntimeArtifact
@@ -85,12 +87,14 @@ __all__ = [
     "k2460_sequence_backend",
     "limits_from_dict",
     "nominal_duration_s",
+    "predecessors",
     "rest_step",
     "sample_schedule",
     "sequence_from_dict",
     "sequencer_packaged_runtime",
     "step_records",
     "to_dict",
+    "trigger_waits",
     "two_phase_sampling",
     "validate",
 ]

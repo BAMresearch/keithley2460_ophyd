@@ -1,4 +1,4 @@
-"""Keithley 2460 ``SequenceBackend`` on the packaged sequencer runtime (ABI oe-k2460-seq-v1).
+"""Keithley 2460 ``SequenceBackend`` on the packaged sequencer runtime (ABI oe-k2460-seq-v2).
 
 Every line sent is a fixed read-only query or a call to a packaged ``oe_seq_*``
 function with numeric arguments, run under ``pcall`` so a runtime error comes
@@ -397,13 +397,12 @@ class Keithley2460SequenceBackend:
     def _observe(self, status: _Status) -> tuple[DeviceState, bool | None]:
         program = self._program
         if status.active:
-            waiting = (
-                status.model == "trigger.STATE_WAITING"
-                and program is not None
-                and program.external_start
-                and status.block == 2  # READY high, then WAIT_START
-            )
-            return (DeviceState.WAITING_START if waiting else DeviceState.RUNNING), status.output
+            if status.model == "trigger.STATE_WAITING" and program is not None:
+                if program.external_start and status.block == 2:  # READY high, then WAIT_START
+                    return DeviceState.WAITING_START, status.output
+                if status.block in {plan.wait_block for plan in program.steps if plan.wait_block}:
+                    return DeviceState.WAITING_TRIGGER, status.output
+            return DeviceState.RUNNING, status.output
         state = {
             "aborted": DeviceState.ABORTED,
             "armed": DeviceState.COMPLETE,
@@ -461,6 +460,7 @@ class Keithley2460SequenceBackend:
                 int(self.four_wire),
                 int(self.terminals == "front"),
                 1 if self.start_edge == "rising" else 2,
+                p.load_line,
             )
         )
 
@@ -641,9 +641,12 @@ class Keithley2460SequenceBackend:
         extra = list(self._errors)
         if status.model == "trigger.STATE_FAILED":
             extra.append("trigger model failed")
-        if status.output:
+        if status.output or logged is None or extra:
+            # Abnormal ends skip the end and stop blocks that clear the digital
+            # outputs: oe_seq_off clears them (LOAD included) even with output OFF.
             self._off("oe_seq_off()")
-            extra.append("output ON after the model ended; forced OFF")
+            if status.output:
+                extra.append("output ON after the model ended; forced OFF")
         if extra and outcome in ("completed", "stopped_cutoff"):
             outcome = "error"
         self._outcome = (outcome, "; ".join(filter(None, [detail, *extra])))

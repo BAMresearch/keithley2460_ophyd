@@ -20,7 +20,7 @@ from .exceptions import (
     ShutdownUnconfirmed,
     UnsupportedCapabilityError,
 )
-from .models import nominal_duration_s, validate
+from .models import nominal_duration_s, trigger_waits, validate
 from .state import DeviceState
 from .validation import integer, positive
 
@@ -31,9 +31,13 @@ EVENT_FIELDS = (
     "event_kind",
     "event_detail",
 )
+# The trigger model reports WAITING only after 100 ms at a wait block
+# (Reference Manual Rev. C, 14-270); until then the host sees RUNNING.
+_WAIT_DETECTION_S = 0.1
 _ACTIVE = {
     DeviceState.RUNNING,
     DeviceState.WAITING_START,
+    DeviceState.WAITING_TRIGGER,
     DeviceState.ARMING,
     DeviceState.PREPARING,
     DeviceState.ABORTING,
@@ -91,6 +95,9 @@ class SequenceFlyer(Device):
         self._halt = threading.Event()
         self._kickoff_time = self._kickoff_epoch = 0.0
         self._running_time: float | None = None
+        # Trigger waits are untimed: observed waiting time pauses the completion clock.
+        self._waiting_since: float | None = None
+        self._waited = 0.0
         self._outcome: str | None = None
         self._outcome_detail = ""
 
@@ -182,6 +189,7 @@ class SequenceFlyer(Device):
             self._completion = None
             self._outcome, self._outcome_detail = None, ""
             self._running_time = None
+            self._waiting_since, self._waited = None, 0.0
             self._halt.clear()
 
         return self._status(operation)
@@ -194,7 +202,7 @@ class SequenceFlyer(Device):
             self._backend.kickoff()
             self._kicked = True
             state, output = self._backend.inspect()
-            if state == DeviceState.RUNNING:
+            if state in (DeviceState.RUNNING, DeviceState.WAITING_TRIGGER):
                 self._running_time = time.monotonic()
             elif state == DeviceState.WAITING_START:
                 if output is not False:
@@ -274,9 +282,25 @@ class SequenceFlyer(Device):
                     else:
                         if self._running_time is None:
                             self._running_time = now
+                        if state == DeviceState.WAITING_TRIGGER:
+                            if self._waiting_since is None:
+                                self._waiting_since = now
+                        elif self._waiting_since is not None:
+                            self._waited += now - self._waiting_since
+                            self._waiting_since = None
                         assert self._request is not None
-                        bound = nominal_duration_s(self._request.sequence) + self._margin
-                        expired = now - self._running_time >= bound
+                        sequence = self._request.sequence
+                        # A wait shorter than a poll is not observed; each may also
+                        # be over-counted by up to one poll, so allow two per wait,
+                        # plus the firmware's delay before it reports WAITING.
+                        bound = nominal_duration_s(sequence) + self._margin
+                        bound += trigger_waits(sequence) * (
+                            2 * self._poll_period + _WAIT_DETECTION_S
+                        )
+                        waited = self._waited + (
+                            0.0 if self._waiting_since is None else now - self._waiting_since
+                        )
+                        expired = now - self._running_time - waited >= bound
                 if expired:
                     self.abort("host_completion_timeout").wait(timeout=5)
                     return

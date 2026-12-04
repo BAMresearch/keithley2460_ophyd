@@ -5,6 +5,7 @@ cell. The 2460 backend under a RunEngine is in test_k2460_sequence_backend.py.
 """
 
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -21,6 +22,8 @@ from keithley2460_ophyd import (
     SequenceFlyer,
     SequencePoll,
     SequenceRequest,
+    Step,
+    StepMode,
     rest_step,
 )
 
@@ -151,3 +154,78 @@ def test_prepare_refuses_an_unstaged_flyer(request_):
     status = flyer.prepare(request_)
     with pytest.raises(Exception):  # noqa: B017 - the status carries the refusal
         status.wait(timeout=5)
+
+
+class TriggerBackend(ListBackend):
+    """Holds without records for ``hold_s`` after kickoff, reporting ``held_state``."""
+
+    def __init__(
+        self, total: int, hold_s: float, held_state: DeviceState, detect_s: float = 0.0
+    ) -> None:
+        super().__init__(total)
+        self.hold_s, self.held_state, self.until = hold_s, held_state, 0.0
+        self.detect_s, self.kicked = detect_s, 0.0
+
+    def inspect(self):
+        with self.lock:
+            now = time.monotonic()
+            if self.state == self.held_state and now >= self.until:
+                self.state = DeviceState.RUNNING
+            if self.state == self.held_state and now - self.kicked < self.detect_s:
+                # The firmware reports WAITING only after the model has waited 100 ms.
+                return DeviceState.RUNNING, True
+            return self.state, self.state in (DeviceState.RUNNING, self.held_state)
+
+    def kickoff(self) -> None:
+        with self.lock:
+            self.kicked = time.monotonic()
+            self.state, self.until = self.held_state, self.kicked + self.hold_s
+
+    def poll(self, max_records: int) -> SequencePoll:
+        with self.lock:
+            if self.state == self.held_state:
+                return SequencePoll(self._rows(0), [], None)
+        return super().poll(max_records)
+
+    def abort(self, reason: str) -> None:
+        with self.lock:
+            if self.state in (DeviceState.RUNNING, self.held_state):
+                self.state = DeviceState.ABORTED
+                self.aborts.append(reason)
+
+
+def trigger_request():
+    limits = SafetyLimits(0, 4, 0.01, 1000, 1000)
+    waits = Step(StepMode.REST, 0.0, 0.1, Sampling(0.1), wait_trigger=True)
+    sequence = Sequence((rest_step(0.1, Sampling(0.1)), waits))  # nominal 0.2 s
+    return SequenceRequest("cycle", sequence, limits)
+
+
+def test_trigger_waits_do_not_count_towards_the_completion_bound():
+    backend = TriggerBackend(2, hold_s=0.6, held_state=DeviceState.WAITING_TRIGGER)
+    flyer = SequenceFlyer(backend, name="k2460", poll_period_s=0.01, completion_margin_s=0)
+    re = RunEngine({}, call_returns_result=True)
+    assert re(fly(flyer, trigger_request())).plan_result == "completed"
+    assert not backend.aborts
+
+
+def test_the_firmware_wait_detection_delay_is_allowed_for():
+    # Rev. C 14-270: the model reports WAITING after 100 ms at a wait block; the
+    # host sees RUNNING meanwhile, which a short nominal run cannot absorb.
+    backend = TriggerBackend(2, hold_s=0.6, held_state=DeviceState.WAITING_TRIGGER, detect_s=0.1)
+    flyer = SequenceFlyer(backend, name="k2460", poll_period_s=0.005, completion_margin_s=0)
+    limits = SafetyLimits(0, 4, 0.01, 1000, 1000)
+    waits = Step(StepMode.REST, 0.0, 0.01, Sampling(0.01), wait_trigger=True)
+    sequence = Sequence((rest_step(0.01, Sampling(0.01)), waits))  # nominal 0.02 s
+    re = RunEngine({}, call_returns_result=True)
+    assert re(fly(flyer, SequenceRequest("cycle", sequence, limits))).plan_result == "completed"
+    assert not backend.aborts
+
+
+def test_a_run_that_holds_while_running_still_times_out():
+    backend = TriggerBackend(2, hold_s=0.6, held_state=DeviceState.RUNNING)
+    flyer = SequenceFlyer(backend, name="k2460", poll_period_s=0.01, completion_margin_s=0)
+    re = RunEngine({}, call_returns_result=True)
+    with pytest.raises(Exception):  # noqa: B017 - the aborted completion fails the plan
+        re(fly(flyer, trigger_request()))
+    assert backend.aborts == ["host_completion_timeout"]

@@ -1,4 +1,4 @@
-"""Pure sequencer compilation and incremental replay (runtime ABI oe-k2460-seq-v1).
+"""Pure sequencer compilation and incremental replay (runtime ABI oe-k2460-seq-v2).
 
 Timing values are commissioned profile inputs, not guarantees. Compilation never
 communicates with an instrument; only the packaged runtime interprets its tables.
@@ -39,6 +39,9 @@ class SequencerProfile:
     busy_line: int = 2
     marker_line: int = 4
     start_line: int = 6
+    # LOAD output: high from the start of every non-REST step until a REST step
+    # starts or the run ends; 0 = no LOAD line.
+    load_line: int = 3
     vlimit_margin_v: float = 0.1
     reading_s: Mapping[float, float] = field(
         default_factory=lambda: {
@@ -65,12 +68,22 @@ class SequencerProfile:
     start_on_lowest_range: bool = True
 
     def __post_init__(self) -> None:
-        lines = (self.ready_line, self.busy_line, self.marker_line, self.start_line)
+        lines: tuple[int, ...] = (
+            self.ready_line,
+            self.busy_line,
+            self.marker_line,
+            self.start_line,
+        )
         for line in lines:
             integer(line, "digital line")
             if line > 6:
                 raise ValidationError("digital lines must be in 1..6")
-        if len(set(lines)) != 4:
+        integer(self.load_line, "load_line", minimum=0)
+        if self.load_line > 6:
+            raise ValidationError("load_line must be in 0..6 (0: no LOAD line)")
+        if self.load_line:
+            lines = (*lines, self.load_line)
+        if len(set(lines)) != len(lines):
             raise ValidationError("digital lines must differ")
         for name in ("vlimit_margin_v", "block_overhead_s", "step_entry_s", "margin_s"):
             positive(getattr(self, name), name, zero=True)
@@ -107,6 +120,8 @@ class SequencerProfile:
         """
         recorded = {f.name for f in fields(cls)} - {"reading_s", *_UNRECORDED}
         kwargs: dict[str, Any] = {name: settings[name] for name in recorded if name in settings}
+        # Runs recorded before the LOAD line existed had none.
+        kwargs.setdefault("load_line", 0)
         reading_s = {
             float(key.removeprefix(_READING_KEY).replace("p", ".")): float(value)  # type: ignore[arg-type]
             for key, value in settings.items()
@@ -181,6 +196,7 @@ class StepPlan:
     on_cutoff: CutoffAction
     abs_window_first: bool
     start_block: int
+    wait_block: int = 0  # the step's trigger WAIT block; 0 without wait_trigger
 
 
 def _call(name: str, *values: float) -> str:
@@ -226,7 +242,7 @@ class SequencerProgram:
     def settings(self) -> dict[str, str | int | float | bool]:
         """Flat equipment metadata, including every timing calibration used."""
         result: dict[str, str | int | float | bool] = {
-            "sequencer_abi": "oe-k2460-seq-v1",
+            "sequencer_abi": "oe-k2460-seq-v2",
             "external_start": self.external_start,
             "capacity": self.capacity,
             "block_count": len(self.blocks),
@@ -241,6 +257,7 @@ class SequencerProgram:
             "busy_line",
             "marker_line",
             "start_line",
+            "load_line",
             "vlimit_margin_v",
             "block_overhead_s",
             "step_entry_s",
@@ -470,6 +487,7 @@ def compile_program(
     ready, busy, marker = (
         1 << (line - 1) for line in (profile.ready_line, profile.busy_line, profile.marker_line)
     )
+    load = 1 << (profile.load_line - 1) if profile.load_line else 0
     if external_start:
         add(BlockKind.DIGIO, ready, ready)
         add(BlockKind.WAIT_START)
@@ -481,6 +499,16 @@ def compile_program(
             labels["repeat_entry"] = len(blocks) + 1
             fix(add(BlockKind.RESET_COUNTER, 0), 0, "repeat_counter")
         labels[f"step_{index}"] = len(blocks) + 1
+        waits = sequence.steps[index].wait_trigger
+        wait_block = 0
+        if waits:
+            # READY high while the previous 0 A rest (or output OFF) waits for an
+            # edge on START; the step's marker block below takes READY low again.
+            add(BlockKind.DIGIO, ready, ready)
+            wait_block = add(BlockKind.WAIT_START)
+        # LOAD follows the step kind; the marker block sets both at the step start.
+        start_pattern = marker | (0 if plan.mode == StepMode.REST else load)
+        start_mask = marker | load | (ready if waits else 0)
         predecessors = [] if index == 0 else [plans[index - 1].mode]
         if repeat is not None and index == repeat.first:
             predecessors.append(plans[repeat.last].mode)
@@ -495,7 +523,7 @@ def compile_program(
             if phase_index == 0:
                 if output_on:
                     add(BlockKind.OUTPUT, 1)
-                add(BlockKind.DIGIO, marker, marker)
+                add(BlockKind.DIGIO, start_pattern, start_mask)
             delay_block = add(BlockKind.DELAY, phase.delay_s)
             measure_block = add(BlockKind.MEASURE, 1)
             if phase_index == 0:
@@ -529,12 +557,17 @@ def compile_program(
                 fix(b, 2, target)
             labels[counter_label] = add(BlockKind.COUNTER, phase.count, delay_block)
             phases.append(replace(phase, measure_block=measure_block))
-        plans[index] = replace(plan, phases=tuple(phases), start_block=labels[f"step_{index}"])
+        plans[index] = replace(
+            plan,
+            phases=tuple(phases),
+            start_block=labels[f"step_{index}"],
+            wait_block=wait_block,
+        )
         if repeat is not None and index == repeat.last:
             labels["repeat_counter"] = add(BlockKind.COUNTER, repeat.count, 0)
             fix(labels["repeat_counter"], 1, f"step_{repeat.first}")
     labels["end"] = add(BlockKind.OUTPUT, 0)
-    mask = ready | busy | marker
+    mask = ready | busy | marker | load
     add(BlockKind.DIGIO, 0, mask)
     add(BlockKind.LOG, 2)
     if any(label == "stop" for _, _, label in fixups):
@@ -681,12 +714,13 @@ class Replayer:
                 continue
             plan = self.program.steps[self._step]
             if not self._started:
+                start = self._previous_t
+                if plan.wait_block:
+                    # After an untimed trigger wait the step starts one sample
+                    # interval before its first sample, not at the last sample.
+                    start = max(start, time - plan.phases[0].interval_s)
                 events.append(
-                    self._event(
-                        self._previous_t,
-                        "step_start",
-                        self.program.sequence.steps[self._step].label,
-                    )
+                    self._event(start, "step_start", self.program.sequence.steps[self._step].label)
                 )
                 self._started = True
             result["step_index"][i], result["repeat_index"][i] = self._step, self._repeat
