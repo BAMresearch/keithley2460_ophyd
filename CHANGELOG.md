@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v0.3.0 (2026-12-04)
+
+### Bug Fixes
+
+- Clear LOAD on abnormal ends, allow for the WAITING detection delay
+  ([`d24dbb1`](https://github.com/BAMresearch/keithley2460_ophyd/commit/d24dbb11c0bbf7df41271d0e77e5d6013ed626ad))
+
+### Documentation
+
+- LOAD line and trigger-gated steps bench-checked (B8 lite)
+  ([`b280113`](https://github.com/BAMresearch/keithley2460_ophyd/commit/b28011379fedea14747da64c057d4a538ec3f380))
+
+### Features
+
+- LOAD output line and trigger-gated steps
+  ([`bb51298`](https://github.com/BAMresearch/keithley2460_ophyd/commit/bb512980e3aa9d3ac76304e515ea1df200709d02))
+
+
 ## v0.2.0 (2026-11-23)
 
 ### Bug Fixes
