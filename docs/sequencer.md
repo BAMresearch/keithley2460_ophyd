@@ -341,10 +341,14 @@ the lowest-range start. Open:
    software assumes not (strict limits in compiler, replay and simulator).
 3. Not yet run on an RC dummy cell: cutoffs, CV taper and marker lag with a
    known capacitive load.
-4. LOAD line and trigger-gated steps (build `seq-v3`): not yet on the
-   instrument. Bench check: LOAD vs the current step on the scope, LOAD low
-   after a cutoff stop and an abort, edge-to-current latency at a step's wait,
-   early and extra edges discarded.
+4. LOAD line and trigger-gated steps (build `seq-v3`): bench-checked 4 Dec
+   2026 on 100 ohm with multimeters and a hand-made START edge (rising). LOAD
+   high (4.6 V) during pulses and through CC + CV, low in rests, after a
+   cutoff stop and after an abort while waiting; one pulse per trigger, rests
+   timed by the 2460; a 4.6 min wait did not trip the host completion bound.
+   Not yet measured: edge-to-current latency at a step's wait and LOAD vs the
+   source step on a scope; the falling edge. Switching runtimes needs a power
+   cycle.
 
 ## 14. Defaults
 
