@@ -37,6 +37,7 @@ from keithley2460_ophyd.models import (  # noqa: E402
     expanded,
 )
 from keithley2460_ophyd.sequence_backend import (  # noqa: E402
+    INSTRUMENT_STATUS_QUERIES,
     Keithley2460SequenceBackend,
     guarded,
     k2460_sequence_backend,
@@ -90,6 +91,7 @@ def make_backend(instrument, clock, **kwargs):
 def backend(instrument, clock):
     b = make_backend(instrument, clock)
     b.connect()
+    b._ensure_runtime()
     return b
 
 
@@ -150,10 +152,10 @@ def test_parsers_reject_malformed_replies():
 # Connection
 
 
-def test_connect_installs_runtime_and_verifies_identity(instrument, clock):
+def test_connect_is_read_only_and_verifies_identity(instrument, clock):
     backend = make_backend(instrument, clock)
     backend.connect()
-    assert instrument.g.oe_seq_runtime_build == "seq-v3"
+    assert instrument.g.oe_seq_runtime_build is None
     assert backend.inspect() == (DeviceState.IDLE, False)
     assert backend.equipment()["firmware"] == "1.7.16a"
 
@@ -187,8 +189,9 @@ def test_the_expected_serial_number_is_required(instrument, clock, serial):
 
 def test_connect_never_installs_under_a_running_model(instrument, clock):
     instrument.g.model_state = "trigger.STATE_RUNNING"
-    with pytest.raises(IncompatibleInstrumentError, match="runtime build"):
-        make_backend(instrument, clock).connect()
+    b = make_backend(instrument, clock)
+    b.connect()
+    assert b.inspect()[0] == DeviceState.RUNNING
     assert instrument.g.oe_seq_runtime_abi is None
 
 
@@ -222,7 +225,9 @@ def test_prepare_uploads_program_and_maps_clock(backend, instrument, limits):
     assert equipment["marker_line"] == 4
     # Every line sent was a fixed query or a guarded packaged call.
     assert all(
-        line.startswith(("print(", "local ok, e = pcall(oe_seq_")) for line in instrument.sent
+        line in INSTRUMENT_STATUS_QUERIES
+        or line.startswith(("print(", "local ok, e = pcall(oe_seq_"))
+        for line in instrument.sent
     )
 
 
@@ -489,7 +494,7 @@ def test_unread_records_of_another_session_must_be_archived(instrument, clock, l
     # The host process dies here; a new one connects to the same instrument.
     second = make_backend(instrument, clock)
     second.connect()
-    assert second.inspect() == (DeviceState.IDLE, False)
+    assert second.inspect() == (DeviceState.COMPLETE, False)
     with pytest.raises(RetainedDataError, match=f"{len(rows)} unread records"):
         second.prepare(request)
     path = second.archive_retained(tmp_path / "retained.npz")
@@ -568,6 +573,7 @@ def test_secure_off_mode_sets_high_z_and_disconnects(instrument, clock, limits):
 def test_secure_off_mode_fails_with_the_output_on(instrument, clock, limits):
     first = make_backend(instrument, clock)
     first.connect()
+    first._ensure_runtime()
     first.close()
     instrument.g.src.output = "smu.ON"
     with pytest.raises(ElectrochemistryError, match="output is not OFF"):
@@ -693,10 +699,14 @@ def test_an_older_runtime_build_on_the_instrument_is_refused(instrument, clock):
     instrument.lua.execute(sequencer_packaged_runtime().source)
     instrument.g.oe_seq_runtime_build = "seq-v1"  # what a runtime from before 264c63c reports
     with pytest.raises(IncompatibleInstrumentError, match="'seq-v1' is not 'seq-v3'"):
-        make_backend(instrument, clock, install_runtime=False).connect()
+        b = make_backend(instrument, clock, install_runtime=False)
+        b.connect()
+        b._ensure_runtime()
     instrument.g.model_state = "trigger.STATE_RUNNING"  # observed, never reinstalled under
     with pytest.raises(IncompatibleInstrumentError, match="'seq-v1' is not 'seq-v3'"):
-        make_backend(instrument, clock).connect()
+        b = make_backend(instrument, clock)
+        b.connect()
+        b._ensure_runtime()
 
 
 def test_a_run_starting_on_the_lowest_range_uploads_and_completes(instrument, clock, limits):
@@ -716,3 +726,106 @@ def test_a_run_starting_on_the_lowest_range_uploads_and_completes(instrument, cl
     readout, _, outcome, detail = drain(backend)
     assert (outcome, detail) == ("completed", "")
     assert len(readout["t_s"]) == len(sim.readout["t_s"])
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_instrument_status_is_allowlisted_and_read_only(instrument, clock, loaded):
+    if loaded:
+        instrument.lua.execute(sequencer_packaged_runtime().source)
+        instrument.lua.execute("oe_seq_buf = { n = 12 }; oe_seq_acked = 3")
+    instrument.lua.execute("smu.source.offmode = smu.OFFMODE_HIGHZ")
+    instrument.lua.execute('push_event(1, "retained", 2, 0)')
+    instrument.g.defbuffer1.n, instrument.g.defbuffer2.n = 17, 29
+    instrument.g.digio.line[6].mode = "TRIGIN"
+    instrument.g.digio.line[6].state = 1
+    b = make_backend(instrument, clock)
+    b.connect()
+    snapshot = instrument.lua.eval(
+        "function() return smu.source.func, smu.source.offmode, "
+        "smu.source.output, smu.measure.func, smu.measure.sense, #events, #log end"
+    )
+    before = snapshot()
+    sent = len(instrument.sent)
+    status = b.instrument_status()
+    assert all(c in INSTRUMENT_STATUS_QUERIES for c in instrument.sent[sent:])
+    assert snapshot() == before
+    assert status["runtime_loaded"] is loaded
+    assert status["runtime_state"] == ("idle" if loaded else "none")
+    assert status["unread_records"] == (9 if loaded else -1)
+    assert status["records"] == (12 if loaded else -1)
+    assert status["acked"] == (3 if loaded else -1)
+    assert status["output_off_highz"] is True
+    assert instrument.g.offmodes["smu.FUNC_DC_CURRENT"] == "smu.OFFMODE_NORMAL"
+    assert status["defbuffer1_n"] == 17 and status["defbuffer2_n"] == 29
+    assert status["eventlog_count"] == 1
+    assert status["digio_states"].endswith("6:1")
+    assert status["digio_modes"].endswith("6:TRIGIN")
+    assert instrument.g.digio.line[6].state == 1
+    assert instrument.g.digio.line[6].mode == "TRIGIN"
+    b.close()
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["smu.measure.sense", "then oe_seq_status()", "digio.line[1].state", "trigger.digin[6].edge"],
+)
+def test_malformed_instrument_status_raises(backend, monkeypatch, expression):
+    query = backend._transport.query
+    monkeypatch.setattr(
+        backend._transport,
+        "query",
+        lambda command: "broken\tunexpected" if expression in command else query(command),
+    )
+    with pytest.raises(TransportProtocolError):
+        backend.instrument_status()
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_stock_count_is_read_only_and_configuration_is_cached(instrument, clock, loaded):
+    from bluesky.plans import count
+
+    if loaded:
+        instrument.lua.execute(sequencer_packaged_runtime().source)
+    b = make_backend(instrument, clock)
+    flyer = SequenceFlyer(b, name="k2460")
+    with pytest.raises(ElectrochemistryError, match="staged"):
+        flyer.read()
+    assert flyer.read_configuration()["k2460_serial_number"]["value"] == ""
+    docs = []
+    re = RunEngine({})
+    re.subscribe(lambda name, doc: docs.append((name, doc)))
+    re(count([flyer]))
+    event = next(doc for name, doc in docs if name == "event")
+    assert event["data"]["k2460_runtime_loaded"] is loaded
+    assert set(event["data"]) == set(flyer.describe())
+    sent = len(instrument.sent)
+    assert flyer.read_configuration()["k2460_serial_number"]["value"] == SERIAL
+    flyer.describe_configuration()
+    assert len(instrument.sent) == sent
+    assert not instrument.connected
+    # Includes stage, stop and close: none calls a mutating packaged function.
+    assert all(
+        c in INSTRUMENT_STATUS_QUERIES or c == "print(localnode.linefreq)" for c in instrument.sent
+    )
+    assert len(instrument.g.log) == 0
+
+
+def test_status_read_refused_while_active(backend, instrument):
+    flyer = SequenceFlyer(backend, name="k2460")
+    flyer.stage()
+    instrument.g.model_state = "trigger.STATE_RUNNING"
+    sent = len(instrument.sent)
+    with pytest.raises(ElectrochemistryError, match="active"):
+        flyer.read()
+    assert all(c in INSTRUMENT_STATUS_QUERIES for c in instrument.sent[sent:])
+
+
+def test_configuration_read_has_no_io_while_active(backend, instrument):
+    flyer = SequenceFlyer(backend, name="k2460")
+    flyer.stage()
+    flyer.read()
+    instrument.g.model_state = "trigger.STATE_RUNNING"
+    sent = len(instrument.sent)
+    assert flyer.read_configuration()["k2460_serial_number"]["value"] == SERIAL
+    flyer.describe_configuration()
+    assert len(instrument.sent) == sent

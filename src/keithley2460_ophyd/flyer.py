@@ -2,6 +2,7 @@
 
 # mypy: disable-error-code="attr-defined,no-untyped-call,misc"
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -24,6 +25,8 @@ from .models import nominal_duration_s, trigger_waits, validate
 from .state import DeviceState
 from .validation import integer, positive
 
+logger = logging.getLogger(__name__)
+
 EVENT_FIELDS = (
     "event_t_s",
     "event_step_index",
@@ -41,6 +44,35 @@ _ACTIVE = {
     DeviceState.ARMING,
     DeviceState.PREPARING,
     DeviceState.ABORTING,
+}
+
+
+# name: (dtype, source expression, unknown sentinel). Shared by describe and caches.
+INSTRUMENT_READ_FIELDS = {
+    "runtime_loaded": ("boolean", 'type(oe_seq_status) == "function"', False),
+    "runtime_state": ("string", "oe_seq_status()", ""),
+    "model_state": ("string", "trigger.model.state()", ""),
+    "model_block": ("integer", "oe_seq_status()", -1),
+    "output_on": ("boolean", "smu.source.output", False),
+    "records": ("integer", "oe_seq_status()", -1),
+    "acked": ("integer", "oe_seq_status()", -1),
+    "unread_records": ("integer", "oe_seq_status(): records - acked", -1),
+    "output_off_highz": ("boolean", "smu.source.output, smu.source.offmode", False),
+    "digio_states": ("string", "digio.line[1..6].state", ""),
+    "defbuffer1_n": ("integer", "defbuffer1.n", -1),
+    "defbuffer2_n": ("integer", "defbuffer2.n", -1),
+    "eventlog_count": ("integer", "eventlog.getcount(eventlog.SEV_ALL)", -1),
+}
+INSTRUMENT_CONFIGURATION_FIELDS = {
+    "serial_number": ("string", "identity.serial_number", ""),
+    "firmware": ("string", "identity.firmware_version", ""),
+    "source_func": ("string", "smu.source.func", ""),
+    "source_offmode": ("string", "smu.source.offmode", ""),
+    "measure_func": ("string", "smu.measure.func", ""),
+    "measure_sense": ("string", "smu.measure.sense", ""),
+    "terminals": ("string", "smu.terminals", ""),
+    "digio_modes": ("string", "digio.line[1..6].mode", ""),
+    "start_edge": ("string", "trigger.digin[profile.start_line].edge", ""),
 }
 
 
@@ -87,6 +119,8 @@ class SequenceFlyer(Device):
         self._pending_lock = threading.Lock()
         self._pending: list[PartialEvent] = []
         self._is_staged = False
+        self._off_confirmed = False
+        self._read_failed_off = False
         self._kicked = False
         self._request: SequenceRequest | None = None
         self._equipment: dict[str, str | int | float | bool] = {}
@@ -100,6 +134,10 @@ class SequenceFlyer(Device):
         self._waited = 0.0
         self._outcome: str | None = None
         self._outcome_detail = ""
+        self._instrument_configuration = {
+            key: {"value": spec[2], "timestamp": 0.0}
+            for key, spec in INSTRUMENT_CONFIGURATION_FIELDS.items()
+        }
 
     @property
     def equipment(self) -> dict[str, str | int | float | bool]:
@@ -125,6 +163,7 @@ class SequenceFlyer(Device):
 
     def _confirmed(self, state: DeviceState | None = None) -> DeviceState:
         actual, output = self._backend.inspect()
+        self._off_confirmed = output is False
         if output is not False:
             raise ShutdownUnconfirmed(f"Output OFF unconfirmed: {actual}, {output}")
         if state is not None and actual != state:
@@ -135,6 +174,7 @@ class SequenceFlyer(Device):
         with self._operation:
             if self._is_staged:
                 raise ElectrochemistryError("Flyer is already staged")
+            self._forget_off()
             self._backend.connect()
             # Keep the connection available for inspection if OFF is uncertain.
             if self._confirmed() in _ACTIVE:
@@ -142,14 +182,28 @@ class SequenceFlyer(Device):
             self._is_staged = True
         return [self]
 
+    def _forget_off(self) -> None:
+        # Every operation that can source invalidates the previous OFF evidence.
+        self._off_confirmed = self._read_failed_off = False
+
     def unstage(self) -> list[Device]:
-        self.stop()
+        with self._operation:
+            read_failed_off = self._read_failed_off and self._off_confirmed
+        if not read_failed_off:
+            self.stop()
         if self._monitor is not None:
             self._monitor.join(timeout=5)
             if self._monitor.is_alive():
                 raise ShutdownUnconfirmed("Completion monitor did not stop")
         with self._operation:
-            self._confirmed()
+            if self._read_failed_off and self._off_confirmed:
+                # With one owner, a read-only failure cannot undo confirmed OFF.
+                # Do not retry its failed transport or replace the run's result.
+                logger.warning(
+                    "Closing after status read failure; output OFF was already confirmed"
+                )
+            else:
+                self._confirmed()
             self._backend.close()
             self._is_staged = False
         return [self]
@@ -181,6 +235,7 @@ class SequenceFlyer(Device):
             with self._pending_lock:
                 if self._pending:
                     raise ElectrochemistryError("Collect pending data before preparing another run")
+            self._forget_off()
             self._backend.prepare(request)
             self._confirmed(DeviceState.PREPARED)
             self._equipment = self._backend.equipment()
@@ -199,6 +254,7 @@ class SequenceFlyer(Device):
             if not self._is_staged or self._request is None or self._kicked:
                 raise ElectrochemistryError("Kickoff requires a prepared staged Flyer")
             self._kickoff_time, self._kickoff_epoch = time.monotonic(), time.time()
+            self._forget_off()
             self._backend.kickoff()
             self._kicked = True
             state, output = self._backend.inspect()
@@ -333,9 +389,12 @@ class SequenceFlyer(Device):
 
     def abort(self, reason: str = "programmatic") -> Status:
         def operation() -> None:
-            state, _ = self._backend.inspect()
+            state, output = self._backend.inspect()
             if state not in _ACTIVE:
+                if output is False:
+                    self._off_confirmed = True
                 return
+            self._forget_off()
             self._backend.abort(reason)
             self._confirmed(DeviceState.ABORTED)
             self._halt.set()
@@ -372,6 +431,7 @@ class SequenceFlyer(Device):
 
     def recover(self) -> Status:
         def operation() -> None:
+            self._forget_off()
             self._backend.recover()
             self._confirmed(DeviceState.IDLE)
 
@@ -412,34 +472,80 @@ class SequenceFlyer(Device):
         return {"readout": readout, "sequence_events": events}
 
     def read_configuration(self) -> dict[str, Any]:
+        with self._operation:
+            return {
+                **{
+                    f"{self.name}_{key}": dict(value)
+                    for key, value in self._instrument_configuration.items()
+                },
+                **{
+                    f"{self.name}_{key}": {"value": value, "timestamp": time.time()}
+                    for key, value in {
+                        "backend": type(self._backend).__name__,
+                        "poll_period_s": self._poll_period,
+                        "chunk_records": self._chunk_records,
+                    }.items()
+                },
+            }
+
+    def _describe_fields(self, fields: dict[str, tuple[Any, ...]]) -> dict[str, DataKey]:
         return {
-            f"{self.name}_{key}": {"value": value, "timestamp": time.time()}
-            for key, value in {
-                "backend": type(self._backend).__name__,
-                "poll_period_s": self._poll_period,
-                "chunk_records": self._chunk_records,
-            }.items()
+            f"{self.name}_{key}": {"source": f"tsp:{spec[1]}", "dtype": spec[0], "shape": []}
+            for key, spec in fields.items()
         }
 
     def describe_configuration(self) -> dict[str, DataKey]:
-        return {
-            key: {
-                "source": f"sequence:{key}",
-                "dtype": "string"
-                if isinstance(value["value"], str)
-                else "integer"
-                if isinstance(value["value"], int)
-                else "number",
-                "shape": [],
+        with self._operation:
+            return {
+                **self._describe_fields(INSTRUMENT_CONFIGURATION_FIELDS),
+                **{
+                    f"{self.name}_{key}": {
+                        "source": f"sequence:{key}",
+                        "dtype": dtype,  # type: ignore[typeddict-item]
+                        "shape": [],
+                    }
+                    for key, dtype in (
+                        ("backend", "string"),
+                        ("poll_period_s", "number"),
+                        ("chunk_records", "integer"),
+                    )
+                },
             }
-            for key, value in self.read_configuration().items()
-        }
 
     def trigger(self) -> Status:
         return self._status(lambda: None)
 
     def read(self) -> dict[str, Any]:
-        return {}
+        with self._operation:
+            if not self._is_staged:
+                raise ElectrochemistryError("Read requires a staged Flyer")
+            try:
+                state, output = self._backend.inspect()
+            except Exception:
+                self._read_failed_off = self._off_confirmed
+                raise
+            if state in _ACTIVE:
+                raise ElectrochemistryError("Cannot read instrument status while active")
+            if output is not False:
+                self._off_confirmed = False
+            try:
+                reader = getattr(self._backend, "instrument_status", None)
+                if reader is None:
+                    raise UnsupportedCapabilityError("Backend has no instrument_status capability")
+                values = reader()
+            except Exception:
+                self._read_failed_off = self._off_confirmed
+                raise
+            timestamp = time.time()
+            self._instrument_configuration = {
+                key: {"value": values[key], "timestamp": timestamp}
+                for key in INSTRUMENT_CONFIGURATION_FIELDS
+            }
+            return {
+                f"{self.name}_{key}": {"value": values[key], "timestamp": timestamp}
+                for key in INSTRUMENT_READ_FIELDS
+            }
 
     def describe(self) -> dict[str, DataKey]:
-        return {}
+        with self._operation:
+            return self._describe_fields(INSTRUMENT_READ_FIELDS)
