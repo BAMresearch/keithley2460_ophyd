@@ -49,6 +49,8 @@ _ACTIVE = {
 
 # name: (dtype, source expression, unknown sentinel). Shared by describe and caches.
 INSTRUMENT_READ_FIELDS = {
+    # False only in a placeholder reading that stands in for a failed read.
+    "read_ok": ("boolean", "host: the status read succeeded", False),
     "runtime_loaded": ("boolean", 'type(oe_seq_status) == "function"', False),
     "runtime_state": ("string", "oe_seq_status()", ""),
     "model_state": ("string", "trigger.model.state()", ""),
@@ -58,7 +60,6 @@ INSTRUMENT_READ_FIELDS = {
     "acked": ("integer", "oe_seq_status()", -1),
     "unread_records": ("integer", "oe_seq_status(): records - acked", -1),
     "output_off_highz": ("boolean", "smu.source.output, smu.source.offmode", False),
-    "digio_states": ("string", "digio.line[1..6].state", ""),
     "defbuffer1_n": ("integer", "defbuffer1.n", -1),
     "defbuffer2_n": ("integer", "defbuffer2.n", -1),
     "eventlog_count": ("integer", "eventlog.getcount(eventlog.SEV_ALL)", -1),
@@ -532,7 +533,7 @@ class SequenceFlyer(Device):
                 reader = getattr(self._backend, "instrument_status", None)
                 if reader is None:
                     raise UnsupportedCapabilityError("Backend has no instrument_status capability")
-                values = reader()
+                values = {**reader(), "read_ok": True}
             except Exception:
                 self._read_failed_off = self._off_confirmed
                 raise

@@ -507,6 +507,21 @@ def test_unread_records_of_another_session_must_be_archived(instrument, clock, l
     assert second.inspect() == (DeviceState.PREPARED, False)
 
 
+@pytest.mark.parametrize("build", [None, "other-build"])
+def test_archive_verifies_the_runtime_build_and_never_installs(instrument, clock, tmp_path, build):
+    if build is not None:
+        instrument.lua.execute(sequencer_packaged_runtime().source)
+        instrument.lua.execute(f'oe_seq_runtime_build = "{build}"')
+    b = make_backend(instrument, clock)
+    b.connect()
+    sent = len(instrument.sent)
+    with pytest.raises(IncompatibleInstrumentError):
+        b.archive_retained(tmp_path / "retained.npz")
+    assert not (tmp_path / "retained.npz").exists()
+    assert not any("oe_seq_ack" in c for c in instrument.sent[sent:])
+    b.close()
+
+
 def test_consecutive_runs_acknowledge_read_records(backend, instrument, limits):
     request = pulse_request(limits)
     _, rows = instrument_records(request.sequence, limits)
@@ -758,7 +773,8 @@ def test_instrument_status_is_allowlisted_and_read_only(instrument, clock, loade
     assert instrument.g.offmodes["smu.FUNC_DC_CURRENT"] == "smu.OFFMODE_NORMAL"
     assert status["defbuffer1_n"] == 17 and status["defbuffer2_n"] == 29
     assert status["eventlog_count"] == 1
-    assert status["digio_states"].endswith("6:1")
+    assert "digio_states" not in status
+    assert not any("].state" in c for c in instrument.sent[sent:])
     assert status["digio_modes"].endswith("6:TRIGIN")
     assert instrument.g.digio.line[6].state == 1
     assert instrument.g.digio.line[6].mode == "TRIGIN"
@@ -767,7 +783,7 @@ def test_instrument_status_is_allowlisted_and_read_only(instrument, clock, loade
 
 @pytest.mark.parametrize(
     "expression",
-    ["smu.measure.sense", "then oe_seq_status()", "digio.line[1].state", "trigger.digin[6].edge"],
+    ["smu.measure.sense", "then oe_seq_status()", "digio.line[1].mode", "trigger.digin[6].edge"],
 )
 def test_malformed_instrument_status_raises(backend, monkeypatch, expression):
     query = backend._transport.query
@@ -797,6 +813,7 @@ def test_stock_count_is_read_only_and_configuration_is_cached(instrument, clock,
     re(count([flyer]))
     event = next(doc for name, doc in docs if name == "event")
     assert event["data"]["k2460_runtime_loaded"] is loaded
+    assert event["data"]["k2460_read_ok"] is True
     assert set(event["data"]) == set(flyer.describe())
     sent = len(instrument.sent)
     assert flyer.read_configuration()["k2460_serial_number"]["value"] == SERIAL

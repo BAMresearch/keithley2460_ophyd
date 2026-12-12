@@ -86,14 +86,10 @@ _SETTINGS_EXPRESSIONS = (
     "eventlog.getcount(eventlog.SEV_ALL)",
 )
 _SETTINGS_QUERY = "print(" + ", ".join(_SETTINGS_EXPRESSIONS) + ")"
-# Rev. C 14-60 documents state readback, but does not explicitly confirm
-# digio.line[n].state in MODE_TRIGGER_IN: that combination remains unverified.
+# Line modes only. Reading digio.line[n].state on the 2460 logged events
+# 1804/1808 at the bench (B8, 8 Dec 2026), so line states are never read.
 # trigger.digin[n].edge readback is verified in Rev. C 14-217.
-_LINES_QUERY = (
-    "print("
-    + ", ".join(f"digio.line[{n}].{field}" for field in ("state", "mode") for n in range(1, 7))
-    + ")"
-)
+_LINES_QUERY = "print(" + ", ".join(f"digio.line[{n}].mode" for n in range(1, 7)) + ")"
 _EDGE_QUERIES = tuple(f"print(trigger.digin[{n}].edge)" for n in range(1, 7))
 INSTRUMENT_STATUS_QUERIES = frozenset(
     (_STATUS_QUERY, _SETTINGS_QUERY, _LINES_QUERY, *_EDGE_QUERIES)
@@ -409,11 +405,15 @@ class Keithley2460SequenceBackend:
             )
         return identity
 
-    def _ensure_runtime(self) -> None:
+    def _ensure_runtime(self, *, install: bool = True) -> None:
+        """Install the packaged runtime if allowed and idle, then verify its build.
+
+        ``install=False`` only verifies: for reading what an earlier session left.
+        """
         if self._runtime_ready:
             return
         model = self._query("print(trigger.model.state())").split("\t")[0]
-        if self._install and model in _INACTIVE_MODEL:
+        if install and self._install and model in _INACTIVE_MODEL:
             artifact = self._artifact
             self._io(
                 lambda: self._transport.load_runtime(
@@ -421,6 +421,8 @@ class Keithley2460SequenceBackend:
                 )
             )
         build = self._query("print(oe_seq_runtime_build)")
+        if build == "nil":
+            raise IncompatibleInstrumentError("no sequencer runtime is loaded")
         if build != self._artifact.build:
             raise IncompatibleInstrumentError(
                 f"sequencer runtime build {build!r} is not {self._artifact.build!r}"
@@ -437,7 +439,7 @@ class Keithley2460SequenceBackend:
                 raise TransportProtocolError("invalid runtime_loaded")
             loaded = settings[0] == "true"
             status = parse_status(self._query(_STATUS_QUERY))
-            lines = _status_fields(self._query(_LINES_QUERY), 12)
+            modes = _status_fields(self._query(_LINES_QUERY), 6)
             edge = _status_fields(self._query(_EDGE_QUERIES[self.profile.start_line - 1]), 1)[0]
             identity = self._identity
             assert identity is not None
@@ -451,7 +453,6 @@ class Keithley2460SequenceBackend:
                 "acked": status.acked,
                 "unread_records": status.records - status.acked if loaded else -1,
                 "output_off_highz": not status.output and settings[2] == "smu.OFFMODE_HIGHZ",
-                "digio_states": " ".join(f"{n}:{v}" for n, v in enumerate(lines[:6], 1)),
                 "defbuffer1_n": _int(settings[6], "defbuffer1 count"),
                 "defbuffer2_n": _int(settings[7], "defbuffer2 count"),
                 "eventlog_count": _int(settings[8], "event count"),
@@ -462,7 +463,7 @@ class Keithley2460SequenceBackend:
                 "measure_func": settings[3],
                 "measure_sense": settings[4],
                 "terminals": settings[5],
-                "digio_modes": " ".join(f"{n}:{v}" for n, v in enumerate(lines[6:], 1)),
+                "digio_modes": " ".join(f"{n}:{v}" for n, v in enumerate(modes, 1)),
                 "start_edge": edge,
             }
 
@@ -780,6 +781,8 @@ class Keithley2460SequenceBackend:
         """Save unread records of an earlier run (raw instrument fields), then release them."""
         with self._lock:
             self._require_connected()
+            # Records are only meaningful from the exact runtime build; never install here.
+            self._ensure_runtime(install=False)
             status = self._status()
             if status.active or status.output:
                 raise ShutdownUnconfirmed("Archive requires an idle model and output OFF")
