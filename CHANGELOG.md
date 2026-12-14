@@ -2,6 +2,22 @@
 
 <!-- version list -->
 
+## v0.4.0 (2026-12-14)
+
+### Bug Fixes
+
+- Review of instrument status (brief 24)
+  ([`2a64cdf`](https://github.com/BAMresearch/keithley2460_ophyd/commit/2a64cdfecd16155d2d50ef212e36fda02b234b25))
+
+- Unread_records counts what the host has not read
+  ([`4791647`](https://github.com/BAMresearch/keithley2460_ophyd/commit/47916478b7e8eacd0b71b9a36c7f4cb16782b291))
+
+### Features
+
+- Instrument state as the flyer's ophyd reading (no runtime change)
+  ([`950757a`](https://github.com/BAMresearch/keithley2460_ophyd/commit/950757a357f5672f160a66e043ecc13d0920ee4e))
+
+
 ## v0.3.0 (2026-12-04)
 
 ### Bug Fixes
