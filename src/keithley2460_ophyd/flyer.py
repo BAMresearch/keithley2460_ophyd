@@ -58,7 +58,7 @@ INSTRUMENT_READ_FIELDS = {
     "output_on": ("boolean", "smu.source.output", False),
     "records": ("integer", "oe_seq_status()", -1),
     "acked": ("integer", "oe_seq_status()", -1),
-    "unread_records": ("integer", "oe_seq_status(): records - acked", -1),
+    "unread_records": ("integer", "oe_seq_status(): records not yet read by the host", -1),
     "output_off_highz": ("boolean", "smu.source.output, smu.source.offmode", False),
     "defbuffer1_n": ("integer", "defbuffer1.n", -1),
     "defbuffer2_n": ("integer", "defbuffer2.n", -1),
@@ -70,7 +70,8 @@ INSTRUMENT_CONFIGURATION_FIELDS = {
     "source_func": ("string", "smu.source.func", ""),
     "source_offmode": ("string", "smu.source.offmode", ""),
     "measure_func": ("string", "smu.measure.func", ""),
-    "measure_sense": ("string", "smu.measure.sense", ""),
+    # Sense of the active measure function only (between runs: current).
+    "measure_sense": ("string", "smu.measure.sense (active measure function)", ""),
     "terminals": ("string", "smu.terminals", ""),
     "digio_modes": ("string", "digio.line[1..6].mode", ""),
     "start_edge": ("string", "trigger.digin[profile.start_line].edge", ""),

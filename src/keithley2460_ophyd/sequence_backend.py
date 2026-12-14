@@ -443,6 +443,9 @@ class Keithley2460SequenceBackend:
             edge = _status_fields(self._query(_EDGE_QUERIES[self.profile.start_line - 1]), 1)[0]
             identity = self._identity
             assert identity is not None
+            # Records this session has read are already with the host (collected
+            # into the run) before they are acknowledged at close.
+            held = max(status.acked, self._read)
             return {
                 "runtime_loaded": loaded,
                 "runtime_state": status.runtime,
@@ -451,7 +454,7 @@ class Keithley2460SequenceBackend:
                 "output_on": status.output,
                 "records": status.records,
                 "acked": status.acked,
-                "unread_records": status.records - status.acked if loaded else -1,
+                "unread_records": status.records - held if loaded else -1,
                 "output_off_highz": not status.output and settings[2] == "smu.OFFMODE_HIGHZ",
                 "defbuffer1_n": _int(settings[6], "defbuffer1 count"),
                 "defbuffer2_n": _int(settings[7], "defbuffer2 count"),

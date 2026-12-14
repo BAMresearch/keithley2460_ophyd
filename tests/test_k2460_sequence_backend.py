@@ -522,6 +522,21 @@ def test_archive_verifies_the_runtime_build_and_never_installs(instrument, clock
     b.close()
 
 
+def test_unread_records_count_what_the_host_has_not_read(backend, instrument, limits):
+    request = pulse_request(limits)
+    _, rows = instrument_records(request.sequence, limits)
+    backend.prepare(request)
+    backend.kickoff()
+    instrument.start()
+    instrument.add(rows)
+    instrument.finish("end")
+    assert drain(backend)[2] == "completed"
+    # Read by the host but not yet acknowledged (that happens at close).
+    status = backend.instrument_status()
+    assert (status["records"], status["acked"]) == (len(rows), 0)
+    assert status["unread_records"] == 0
+
+
 def test_consecutive_runs_acknowledge_read_records(backend, instrument, limits):
     request = pulse_request(limits)
     _, rows = instrument_records(request.sequence, limits)
