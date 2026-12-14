@@ -229,3 +229,29 @@ def test_a_run_that_holds_while_running_still_times_out():
     with pytest.raises(Exception):  # noqa: B017 - the aborted completion fails the plan
         re(fly(flyer, trigger_request()))
     assert backend.aborts == ["host_completion_timeout"]
+
+
+def test_status_capability_is_optional():
+    from keithley2460_ophyd.exceptions import UnsupportedCapabilityError
+
+    flyer = SequenceFlyer(ListBackend(0), name="k2460")
+    assert flyer.describe()
+    flyer.stage()
+    with pytest.raises(UnsupportedCapabilityError, match="instrument_status"):
+        flyer.read()
+    flyer.unstage()
+
+
+def test_failed_status_read_cannot_skip_shutdown_after_a_later_kickoff(request_):
+    from keithley2460_ophyd.exceptions import UnsupportedCapabilityError
+
+    backend = ListBackend(10, hold=True)
+    flyer = SequenceFlyer(backend, name="k2460")
+    flyer.stage()
+    with pytest.raises(UnsupportedCapabilityError):
+        flyer.read()
+    flyer.prepare(request_).wait(1)
+    flyer.kickoff().wait(1)
+    flyer.unstage()
+    assert backend.aborts == ["bluesky_stop"]
+    assert backend.state == DeviceState.ABORTED

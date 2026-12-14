@@ -49,7 +49,7 @@ src = { func = "smu.FUNC_DC_VOLTAGE", output = "smu.OFF", level = 0 }
 offmodes = { ["smu.FUNC_DC_CURRENT"] = "smu.OFFMODE_NORMAL",
              ["smu.FUNC_DC_VOLTAGE"] = "smu.OFFMODE_NORMAL" }
 stale_on = false
-meas = { func = "smu.FUNC_DC_VOLTAGE" }
+meas = { func = "smu.FUNC_DC_VOLTAGE", sense = "smu.SENSE_2WIRE" }
 src_store, meas_store = {}, {}
 smu.source = setmetatable({ vlimit = { level = 0 }, ilimit = { level = 0 }, configlist = {
     create = function(name) rec("src_create", name) end,
@@ -108,11 +108,12 @@ trigger = {
     },
 }
 for i = 1, 6 do
-    trigger.digin[i] = { clear = function() rec("digin_clear", i) end }
+    trigger.digin[i] = { edge = "RISING", clear = function() rec("digin_clear", i) end }
 end
 digio = { MODE_DIGITAL_OUT = "OUT", MODE_TRIGGER_IN = "TRIGIN",
           STATE_LOW = "LOW", STATE_HIGH = "HIGH", line = {} }
-for i = 1, 6 do digio.line[i] = {} end
+for i = 1, 6 do digio.line[i] = { state = 0, mode = "OUT" } end
+defbuffer1, defbuffer2 = { n = 0 }, { n = 0 }
 buffers = {}
 buffer = {
     STYLE_STANDARD = "STD",

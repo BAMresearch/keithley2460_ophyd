@@ -69,6 +69,40 @@ _LOGGED = {"OE_T0": "t0", "OE_END": "end", "OE_STOP": "stop", "OE_DONE": "done"}
 _RAW_FIELDS = ("seconds", "fraction", "reading", "source", "status", "source_status")
 
 
+# Frozen, read-only status queries. Never consume events or input detectors.
+_STATUS_QUERY = (
+    'if type(oe_seq_status) == "function" then oe_seq_status() '
+    'else print("none", (trigger.model.state()), -1, smu.source.output, -1, -1) end'
+)
+_SETTINGS_EXPRESSIONS = (
+    'type(oe_seq_status) == "function"',
+    "smu.source.func",
+    "smu.source.offmode",
+    "smu.measure.func",
+    "smu.measure.sense",
+    "smu.terminals",
+    "defbuffer1.n",
+    "defbuffer2.n",
+    "eventlog.getcount(eventlog.SEV_ALL)",
+)
+_SETTINGS_QUERY = "print(" + ", ".join(_SETTINGS_EXPRESSIONS) + ")"
+# Line modes only. Reading digio.line[n].state on the 2460 logged events
+# 1804/1808 at the bench (B8, 8 Dec 2026), so line states are never read.
+# trigger.digin[n].edge readback is verified in Rev. C 14-217.
+_LINES_QUERY = "print(" + ", ".join(f"digio.line[{n}].mode" for n in range(1, 7)) + ")"
+_EDGE_QUERIES = tuple(f"print(trigger.digin[{n}].edge)" for n in range(1, 7))
+INSTRUMENT_STATUS_QUERIES = frozenset(
+    (_STATUS_QUERY, _SETTINGS_QUERY, _LINES_QUERY, *_EDGE_QUERIES)
+)
+
+
+def _status_fields(reply: str, count: int) -> list[str]:
+    values = reply.split("\t")
+    if len(values) != count or any(not v or v == "nil" for v in values):
+        raise TransportProtocolError(f"malformed instrument status reply: {reply!r}")
+    return values
+
+
 class SequenceTransport(Protocol):
     """One connection owned exclusively by this backend."""
 
@@ -147,7 +181,7 @@ def _int(value: str, name: str) -> int:
         number = float(value)
     except ValueError as exc:
         raise TransportProtocolError(f"invalid {name}: {value!r}") from exc
-    if number != int(number):
+    if not np.isfinite(number) or number != int(number):
         raise TransportProtocolError(f"invalid {name}: {value!r}")
     return int(number)
 
@@ -203,8 +237,8 @@ def parse_records(reply: str, count: int) -> tuple[NDArray[Any], ...]:
 class Keithley2460SequenceBackend:
     """Sequences on a 2460 through the packaged sequencer runtime.
 
-    ``connect`` installs the exact packaged runtime with output OFF (it is lost
-    at power-off) unless a model is still running from another session.
+    ``connect`` is read-only. Preparation installs the packaged runtime with
+    output OFF unless a model is still running from another session.
     A run's records are acknowledged to the instrument when this backend has
     read them all and the run has concluded, at ``close`` (Flyer unstage) or at
     the next ``prepare``. Records nobody acknowledged (a crashed host, a
@@ -260,6 +294,7 @@ class Keithley2460SequenceBackend:
         self._identity: InstrumentIdentity | None = None
         self._clock: ClockOffset | None = None
         self._pre_run_events = ""
+        self._runtime_ready = False
         self._reset_run(None)
 
     def _reset_run(self, program: SequencerProgram | None) -> None:
@@ -301,7 +336,11 @@ class Keithley2460SequenceBackend:
         return reply
 
     def _status(self) -> _Status:
-        return parse_status(self._run("oe_seq_status()"))
+        try:
+            return parse_status(self._query(_STATUS_QUERY))
+        except TransportProtocolError:
+            self._broken = True
+            raise
 
     def _off(self, call: str) -> None:
         reply = self._run(call)
@@ -329,6 +368,7 @@ class Keithley2460SequenceBackend:
                 return
             # A new session does not know which records an earlier one read.
             self._reset_run(None)
+            self._runtime_ready = False
             self._io(self._transport.connect)
             try:
                 identity = self._verify()
@@ -363,9 +403,17 @@ class Keithley2460SequenceBackend:
                 f"line frequency {frequency} Hz; the timing profile is for "
                 f"{self._line_frequency} Hz"
             )
+        return identity
+
+    def _ensure_runtime(self, *, install: bool = True) -> None:
+        """Install the packaged runtime if allowed and idle, then verify its build.
+
+        ``install=False`` only verifies: for reading what an earlier session left.
+        """
+        if self._runtime_ready:
+            return
         model = self._query("print(trigger.model.state())").split("\t")[0]
-        # A model still running from another session is observed, never reinstalled under.
-        if self._install and model in _INACTIVE_MODEL:
+        if install and self._install and model in _INACTIVE_MODEL:
             artifact = self._artifact
             self._io(
                 lambda: self._transport.load_runtime(
@@ -373,11 +421,54 @@ class Keithley2460SequenceBackend:
                 )
             )
         build = self._query("print(oe_seq_runtime_build)")
+        if build == "nil":
+            raise IncompatibleInstrumentError("no sequencer runtime is loaded")
         if build != self._artifact.build:
             raise IncompatibleInstrumentError(
                 f"sequencer runtime build {build!r} is not {self._artifact.build!r}"
             )
-        return identity
+
+        self._runtime_ready = True
+
+    def instrument_status(self) -> dict[str, str | int | bool]:
+        """Read fixed expressions through the staged connection, without changing state."""
+        with self._lock:
+            self._require_connected()
+            settings = _status_fields(self._query(_SETTINGS_QUERY), 9)
+            if settings[0] not in ("true", "false"):
+                raise TransportProtocolError("invalid runtime_loaded")
+            loaded = settings[0] == "true"
+            status = parse_status(self._query(_STATUS_QUERY))
+            modes = _status_fields(self._query(_LINES_QUERY), 6)
+            edge = _status_fields(self._query(_EDGE_QUERIES[self.profile.start_line - 1]), 1)[0]
+            identity = self._identity
+            assert identity is not None
+            # Records this session has read are already with the host (collected
+            # into the run) before they are acknowledged at close.
+            held = max(status.acked, self._read)
+            return {
+                "runtime_loaded": loaded,
+                "runtime_state": status.runtime,
+                "model_state": status.model,
+                "model_block": status.block,
+                "output_on": status.output,
+                "records": status.records,
+                "acked": status.acked,
+                "unread_records": status.records - held if loaded else -1,
+                "output_off_highz": not status.output and settings[2] == "smu.OFFMODE_HIGHZ",
+                "defbuffer1_n": _int(settings[6], "defbuffer1 count"),
+                "defbuffer2_n": _int(settings[7], "defbuffer2 count"),
+                "eventlog_count": _int(settings[8], "event count"),
+                "serial_number": identity.serial_number,
+                "firmware": identity.firmware_version,
+                "source_func": settings[1],
+                "source_offmode": settings[2],
+                "measure_func": settings[3],
+                "measure_sense": settings[4],
+                "terminals": settings[5],
+                "digio_modes": " ".join(f"{n}:{v}" for n, v in enumerate(modes, 1)),
+                "start_edge": edge,
+            }
 
     def close(self) -> None:
         with self._lock:
@@ -473,6 +564,7 @@ class Keithley2460SequenceBackend:
         with self._lock:
             self.connect()
             try:
+                self._ensure_runtime()
                 status = self._status()
                 if not status.active and status.records == status.acked:
                     self._configure(limits)
@@ -487,6 +579,7 @@ class Keithley2460SequenceBackend:
     def prepare(self, request: SequenceRequest) -> None:
         with self._lock:
             self._require_connected()
+            self._ensure_runtime()
             status = self._status()
             state, output = self._observe(status)
             if status.active or output is not False:
@@ -680,6 +773,7 @@ class Keithley2460SequenceBackend:
                         pass
                     raise
                 self._broken = False
+            self._ensure_runtime()
             self._off("oe_seq_off()")
             self._call("oe_seq_initialize()", prints=False)
             self._kicked = False
@@ -690,6 +784,8 @@ class Keithley2460SequenceBackend:
         """Save unread records of an earlier run (raw instrument fields), then release them."""
         with self._lock:
             self._require_connected()
+            # Records are only meaningful from the exact runtime build; never install here.
+            self._ensure_runtime(install=False)
             status = self._status()
             if status.active or status.output:
                 raise ShutdownUnconfirmed("Archive requires an idle model and output OFF")
