@@ -22,8 +22,8 @@ Releases come from `main` through a release pull request (python-semantic-releas
 configured in `pyproject.toml`):
 
 1. After the checks pass on `main`, CI opens or updates the PR
-   `chore(release): vX.Y.Z` from the commits since the last tag: `feat` gives a
-   minor version, `fix` and `perf` a patch (major versions only after 1.0).
+   `chore(release): vX.Y.Z` from the commits since the last tag: `feat` and `enh`
+   give a minor version, `fix` and `perf` a patch (major versions only after 1.0).
    It sets `__version__` and adds the version's section to `CHANGELOG.md`;
    edit the notes on its branch if needed.
 2. The same job starts CI on the release branch, whose checks appear on the PR

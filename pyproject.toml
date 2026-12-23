@@ -95,6 +95,13 @@ commit_parser = "conventional"
 allow_zero_version = true
 major_on_zero = false
 
+[tool.semantic_release.commit_parser_options]
+# `enh` is one of the project's commit types and gives a minor version, as
+# `feat` does; without this table python-semantic-release ignores it.
+allowed_tags = ["build", "chore", "ci", "docs", "feat", "enh", "fix", "perf", "style", "refactor", "test"]
+minor_tags = ["feat", "enh"]
+patch_tags = ["fix", "perf"]
+
 [tool.semantic_release.branches.main]
 match = "main"
 
